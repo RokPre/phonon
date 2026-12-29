@@ -1,0 +1,14 @@
+{
+  "format": "phonon2-dense-fp16-v1",
+  "source_path": ".cache/phonon/models/phonon-2/model.fermion",
+  "source_sha256": "4b6bfa3a12cc3c4e0a54f2ab3ec4ca7a842b09e5c7ecfc8e7ca0ac6cc8c11468",
+  "source_bytes": 177438361,
+  "dense_path": ".cache/phonon/models/phonon-2/model.dense.fp16.safetensors",
+  "dense_sha256": "b946bddc0bc7684b2803a83140271cf605607425c9726efcb29090836ec265a4",
+  "dense_bytes": 1254196060,
+  "tensor_count": 723,
+  "fp16_weight_bytes": 1254114572,
+  "counter_buffer_count": 24,
+  "conversion_seconds": 21.692,
+  "process_peak_rss_mib": 1463.04
+}

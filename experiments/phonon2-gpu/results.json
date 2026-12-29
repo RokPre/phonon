@@ -62,7 +62,7 @@
     "median_rtf": 0.0919090909090909
   },
   "cuda": {
-    "engine": "unchanged docker-phonon2 CUDA engine source",
+    "engine": "docker-phonon2 CUDA engine source, packed mode (measured before the dense sidecar loader was added)",
     "torch": "2.7.1+cu126",
     "cuda_runtime": "12.6",
     "device": "NVIDIA GeForce GTX 1070",

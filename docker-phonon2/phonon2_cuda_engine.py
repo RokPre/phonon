@@ -38,6 +38,29 @@ HF_CONFIG = {
 def log(message: str) -> None:
     print(f"[phonon-cuda] {message}", file=sys.stderr, flush=True)
 
+def _validate_dense_checkpoint(path: Path, manifest: dict) -> None:
+    from safetensors import safe_open
+
+    if manifest.get("format") != "fermion-five-value-parakeet-v1":
+        raise SystemExit("[phonon-cuda] unsupported packed source manifest format")
+    with safe_open(str(path), framework="pt", device="cpu") as dense:
+        metadata = dense.metadata() or {}
+        if metadata.get("format") != "phonon2-dense-fp16-v1":
+            raise SystemExit("[phonon-cuda] dense checkpoint has an unsupported format")
+        if metadata.get("source_sha256") != manifest.get("container_sha256"):
+            raise SystemExit("[phonon-cuda] dense checkpoint does not match the packed source manifest")
+        keys = dense.keys()
+        if metadata.get("tensor_count") != str(len(keys)):
+            raise SystemExit("[phonon-cuda] dense checkpoint tensor count does not match its metadata")
+        for key in keys:
+            expected_dtype = "I64" if key.endswith("num_batches_tracked") else "F16"
+            actual_dtype = dense.get_slice(key).get_dtype()
+            if actual_dtype != expected_dtype:
+                raise SystemExit(
+                    f"[phonon-cuda] dense checkpoint tensor {key} has dtype {actual_dtype}, expected {expected_dtype}"
+                )
+
+
 
 # ---------------------------------------------------------------- slaney mel (librosa's matrix, numpy)
 def _hz_to_mel(f):
@@ -107,6 +130,7 @@ class Transcriber:
         if not torch.cuda.is_available():
             raise SystemExit("[phonon-cuda] no CUDA device available. This image requires an NVIDIA GPU "
                              "(docker run --gpus all ...); on Apple silicon use the fermion-research pip package instead.")
+        self.device = torch.device("cuda", torch.cuda.current_device())
         from transformers import ParakeetForTDT, ParakeetTDTConfig
         from fermion_container import read_container
         self.torch = torch; self.model_key = model_key; self.model_dir = Path(model_dir)
@@ -116,31 +140,60 @@ class Transcriber:
         self.pad_s = float(os.environ.get("PHONON2_CUDA_PAD_S", "5.0"))
         self.K = int(os.environ.get("PHONON2_CUDA_K", "16"))
         self.dtype = getattr(torch, os.environ.get("PHONON2_CUDA_DTYPE", "bfloat16"))
+        self.checkpoint_format = os.environ.get("PHONON2_CHECKPOINT_FORMAT", "packed").lower()
+        if self.checkpoint_format not in {"packed", "dense-fp16"}:
+            raise SystemExit(f"[phonon-cuda] unsupported checkpoint format {self.checkpoint_format!r}")
+        dense_path = self.model_dir / "model.dense.fp16.safetensors"
         started = time.perf_counter()
         log(f"loading Phonon-2 from {self.model_dir} ...")
         cfg = ParakeetTDTConfig(**HF_CONFIG)
-        model = ParakeetForTDT(cfg)
-        tensors, index, raw = read_container(str(self.model_dir / "model.fermion"), with_raw=True)
-        sd = {}
-        for k, v in tensors.items():
-            if k.endswith("num_batches_tracked"):
-                v32 = float(np.asarray(v, dtype=np.float32).reshape(-1)[0])
-                sd[k] = torch.tensor(int(v32) if np.isfinite(v32) else 0, dtype=torch.int64)
-            else:
-                arr = np.ascontiguousarray(v.astype(np.float32))
-                if arr.ndim == 2 and re.search(r"\.conv\.pointwise_conv[12]\.weight$", k):
-                    arr = arr[:, :, None]
-                sd[k] = torch.from_numpy(arr)
-        missing, unexpected = model.load_state_dict(sd, strict=False)
-        missing = [k for k in missing if not k.endswith("num_batches_tracked")]
-        if missing or unexpected:
-            raise SystemExit(f"[phonon-cuda] load: missing {missing[:5]} unexpected {list(unexpected)[:5]}")
-        del tensors, sd
-        model = model.to(self.dtype).cuda().eval()
-        del raw
+        if self.checkpoint_format == "dense-fp16":
+            if self.dtype != torch.float16:
+                raise SystemExit("[phonon-cuda] dense-fp16 checkpoint requires PHONON2_CUDA_DTYPE=float16")
+            if not dense_path.is_file():
+                raise SystemExit(f"[phonon-cuda] dense-fp16 checkpoint not found: {dense_path}")
+            manifest_path = self.model_dir / "packed_manifest.json"
+            if not manifest_path.is_file():
+                raise SystemExit(f"[phonon-cuda] packed source manifest not found: {manifest_path}")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if manifest.get("format") != "fermion-five-value-parakeet-v1":
+                raise SystemExit(f"[phonon-cuda] unsupported packed source manifest: {manifest_path}")
+            _validate_dense_checkpoint(dense_path, manifest)
+            with torch.device("meta"):
+                model = ParakeetForTDT(cfg)
+            from safetensors.torch import load_file
+            sd = load_file(str(dense_path), device=str(self.device))
+            model.load_state_dict(sd, strict=True, assign=True)
+            del sd
+            pe = model.encoder.encode_positions
+            model.encoder.encode_positions = type(pe)(pe.config)
+            left = [n for n, t in list(model.named_parameters()) + list(model.named_buffers()) if t.device.type == "meta"]
+            if left:
+                raise SystemExit(f"[phonon-cuda] dense-fp16 load left tensors on meta: {left[:5]}")
+        else:
+            model = ParakeetForTDT(cfg)
+            tensors, index, raw = read_container(str(self.model_dir / "model.fermion"), with_raw=True)
+            sd = {}
+            for k, v in tensors.items():
+                if k.endswith("num_batches_tracked"):
+                    v32 = float(np.asarray(v, dtype=np.float32).reshape(-1)[0])
+                    sd[k] = torch.tensor(int(v32) if np.isfinite(v32) else 0, dtype=torch.int64)
+                else:
+                    arr = np.ascontiguousarray(v.astype(np.float32))
+                    if arr.ndim == 2 and re.search(r"\.conv\.pointwise_conv[12]\.weight$", k):
+                        arr = arr[:, :, None]
+                    sd[k] = torch.from_numpy(arr)
+            missing, unexpected = model.load_state_dict(sd, strict=False)
+            missing = [k for k in missing if not k.endswith("num_batches_tracked")]
+            if missing or unexpected:
+                raise SystemExit(f"[phonon-cuda] load: missing {missing[:5]} unexpected {list(unexpected)[:5]}")
+            del tensors, sd
+        model = model.to(device=self.device, dtype=self.dtype).eval()
+        if self.checkpoint_format == "packed":
+            del raw
         self.model = model; self.cfg = cfg
         self.blank = cfg.blank_token_id; self.V = cfg.vocab_size
-        self.durations = torch.tensor(cfg.durations, device="cuda", dtype=torch.long)
+        self.durations = torch.tensor(cfg.durations, device=self.device, dtype=torch.long)
         self.max_sym = getattr(cfg, "max_symbols_per_step", 10) or 10
         lstm = model.decoder.lstm; self.L = lstm.num_layers; self.H = lstm.hidden_size
         self.Wih = [getattr(lstm, f"weight_ih_l{l}") for l in range(self.L)]
@@ -149,14 +202,14 @@ class Transcriber:
         self.bhh = [getattr(lstm, f"bias_hh_l{l}", None) for l in range(self.L)]
         vocab = json.loads((self.model_dir / "config.json").read_text())["joint"]["vocabulary"]
         self.vocab = list(vocab)
-        self.window = torch.hann_window(WIN, periodic=False, device="cuda")
-        self.melf = torch.from_numpy(mel_filters()).cuda()
+        self.window = torch.hann_window(WIN, periodic=False, device=self.device)
+        self.melf = torch.from_numpy(mel_filters()).to(self.device)
         self.graphs = {}
         # hotwords (hotwords.py, shared with the pip engines): a separate captured graph per (Tcap, state bucket, piece
         # bucket) runs the biased step; with no hotwords the graphs above run, unchanged.
         from hotwords import HotwordState
         self.hw = HotwordState(); self.graphs_b = {}; self._hw_cache = {}
-        self.device_name = torch.cuda.get_device_name(0)
+        self.device_name = torch.cuda.get_device_name(self.device)
         self.load_s = time.perf_counter() - started
         # warm-up (PHONON2_CUDA_WARMUP=all, default): run one silent clip per padded bucket up to the 30 s segment length, so
         # one-time per-shape setup happens at load rather than on a user's first request of that length. =first runs a
@@ -170,7 +223,7 @@ class Transcriber:
             self.warm_s = time.perf_counter() - t_w; self.warm_buckets = nb
         else:
             self.transcribe(np.zeros(int(2 * SAMPLE_RATE), dtype=np.float32)); self.warm_s = time.perf_counter() - t_w; self.warm_buckets = 1
-        log(f"loaded in {self.load_s:.1f}s on {self.device_name} (path=dense, "
+        log(f"loaded in {self.load_s:.1f}s on {self.device_name} (checkpoint={self.checkpoint_format}, "
             f"{str(self.dtype).split('.')[-1]}, CUDA graphs K={self.K}, pad bucket {self.pad_s:.0f} s; warmed {self.warm_buckets} bucket(s) in {self.warm_s:.1f}s)")
 
     # ---- front end (GPU) -----------------------------------------------------------------------------------
@@ -182,16 +235,16 @@ class Transcriber:
     def _features(self, wave: np.ndarray):
         torch = self.torch
         n = len(wave); Lmax = self._bucket(n, self.pad_s) if self.pad_s > 0 else n
-        x = torch.zeros((1, Lmax), device="cuda", dtype=torch.float32)
-        x[0, :n] = torch.as_tensor(np.asarray(wave, dtype=np.float32), device="cuda")
-        lens = torch.tensor([n], device="cuda")
-        tmask = torch.arange(Lmax, device="cuda")[None, :] < lens[:, None]
+        x = torch.zeros((1, Lmax), device=self.device, dtype=torch.float32)
+        x[0, :n] = torch.as_tensor(np.asarray(wave, dtype=np.float32), device=self.device)
+        lens = torch.tensor([n], device=self.device)
+        tmask = torch.arange(Lmax, device=self.device)[None, :] < lens[:, None]
         x = torch.cat([x[:, :1], x[:, 1:] - PREEMPH * x[:, :-1]], dim=1).masked_fill(~tmask, 0.0)
         st = torch.stft(x, N_FFT, hop_length=HOP, win_length=WIN, window=self.window, return_complex=True, pad_mode="constant")
         mag = torch.view_as_real(st); mag = torch.sqrt(mag.pow(2).sum(-1)).pow(2)
         mel = torch.log(self.melf @ mag + LOG_GUARD).permute(0, 2, 1)
         flen = torch.floor_divide(lens + N_FFT // 2 * 2 - N_FFT, HOP)
-        am = torch.arange(mel.shape[1], device="cuda")[None, :] < flen[:, None]
+        am = torch.arange(mel.shape[1], device=self.device)[None, :] < flen[:, None]
         m = am.unsqueeze(-1); melm = mel * m
         mean = (melm.sum(1) / flen.unsqueeze(-1)).unsqueeze(1)
         var = (((melm - mean) ** 2) * m).sum(1) / (flen - 1).unsqueeze(-1)
@@ -278,15 +331,15 @@ class Transcriber:
         if key in self.graphs_b:
             return self.graphs_b[key]
         K = self.K
-        S = {"encp": torch.zeros(1, Tcap, self.H, device="cuda", dtype=self.dtype), "lens": torch.zeros(1, dtype=torch.long, device="cuda"),
-             "t": torch.zeros(1, dtype=torch.long, device="cuda"), "last": torch.full((1,), self.blank, dtype=torch.long, device="cuda"),
-             "h": torch.zeros(self.L, 1, self.H, device="cuda", dtype=self.dtype), "c": torch.zeros(self.L, 1, self.H, device="cuda", dtype=self.dtype),
-             "nsym": torch.zeros(1, dtype=torch.long, device="cuda"), "toks": torch.full((K, 1), -1, dtype=torch.long, device="cuda"),
-             "frames": torch.zeros((K, 1), dtype=torch.long, device="cuda"), "durs": torch.zeros((K, 1), dtype=torch.long, device="cuda"),
-             "active": torch.zeros((), dtype=torch.bool, device="cuda"),
-             "bstate": torch.zeros(1, dtype=torch.long, device="cuda"), "table": torch.zeros((Scap, Kcap), dtype=torch.long, device="cuda"),
-             "ptoks": torch.full((Kcap,), self.V, dtype=torch.long, device="cuda"), "col": torch.full((self.V,), -1, dtype=torch.long, device="cuda"),
-             "depth": torch.zeros(Scap, dtype=torch.long, device="cuda"), "lam": torch.zeros((), dtype=torch.float32, device="cuda")}
+        S = {"encp": torch.zeros(1, Tcap, self.H, device=self.device, dtype=self.dtype), "lens": torch.zeros(1, dtype=torch.long, device=self.device),
+             "t": torch.zeros(1, dtype=torch.long, device=self.device), "last": torch.full((1,), self.blank, dtype=torch.long, device=self.device),
+             "h": torch.zeros(self.L, 1, self.H, device=self.device, dtype=self.dtype), "c": torch.zeros(self.L, 1, self.H, device=self.device, dtype=self.dtype),
+             "nsym": torch.zeros(1, dtype=torch.long, device=self.device), "toks": torch.full((K, 1), -1, dtype=torch.long, device=self.device),
+             "frames": torch.zeros((K, 1), dtype=torch.long, device=self.device), "durs": torch.zeros((K, 1), dtype=torch.long, device=self.device),
+             "active": torch.zeros((), dtype=torch.bool, device=self.device),
+             "bstate": torch.zeros(1, dtype=torch.long, device=self.device), "table": torch.zeros((Scap, Kcap), dtype=torch.long, device=self.device),
+             "ptoks": torch.full((Kcap,), self.V, dtype=torch.long, device=self.device), "col": torch.full((self.V,), -1, dtype=torch.long, device=self.device),
+             "depth": torch.zeros(Scap, dtype=torch.long, device=self.device), "lam": torch.zeros((), dtype=torch.float32, device=self.device)}
 
         def block():
             t, last, h, cc, nsym, bs = S["t"], S["last"], S["h"], S["c"], S["nsym"], S["bstate"]
@@ -347,12 +400,12 @@ class Transcriber:
         if Tcap in self.graphs:
             return self.graphs[Tcap]
         K = self.K
-        S = {"encp": torch.zeros(1, Tcap, self.H, device="cuda", dtype=self.dtype), "lens": torch.zeros(1, dtype=torch.long, device="cuda"),
-             "t": torch.zeros(1, dtype=torch.long, device="cuda"), "last": torch.full((1,), self.blank, dtype=torch.long, device="cuda"),
-             "h": torch.zeros(self.L, 1, self.H, device="cuda", dtype=self.dtype), "c": torch.zeros(self.L, 1, self.H, device="cuda", dtype=self.dtype),
-             "nsym": torch.zeros(1, dtype=torch.long, device="cuda"), "toks": torch.full((K, 1), -1, dtype=torch.long, device="cuda"),
-             "frames": torch.zeros((K, 1), dtype=torch.long, device="cuda"), "durs": torch.zeros((K, 1), dtype=torch.long, device="cuda"),
-             "active": torch.zeros((), dtype=torch.bool, device="cuda")}
+        S = {"encp": torch.zeros(1, Tcap, self.H, device=self.device, dtype=self.dtype), "lens": torch.zeros(1, dtype=torch.long, device=self.device),
+             "t": torch.zeros(1, dtype=torch.long, device=self.device), "last": torch.full((1,), self.blank, dtype=torch.long, device=self.device),
+             "h": torch.zeros(self.L, 1, self.H, device=self.device, dtype=self.dtype), "c": torch.zeros(self.L, 1, self.H, device=self.device, dtype=self.dtype),
+             "nsym": torch.zeros(1, dtype=torch.long, device=self.device), "toks": torch.full((K, 1), -1, dtype=torch.long, device=self.device),
+             "frames": torch.zeros((K, 1), dtype=torch.long, device=self.device), "durs": torch.zeros((K, 1), dtype=torch.long, device=self.device),
+             "active": torch.zeros((), dtype=torch.bool, device=self.device)}
 
         def block():
             t, last, h, cc, nsym = S["t"], S["last"], S["h"], S["c"], S["nsym"]

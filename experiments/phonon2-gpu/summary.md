@@ -4,7 +4,7 @@
 
 ## Runtime and proof
 
-- CUDA runtime: PyTorch `2.7.1+cu126`, CUDA 12.6; official Phonon-2 engine source loaded unchanged from `docker-phonon2/phonon2_cuda_engine.py`.
+- CUDA runtime: PyTorch `2.7.1+cu126`, CUDA 12.6; this original comparison used the packed `model.fermion` loader before the dense sidecar path was added. The separate packed-versus-dense checkpoint results are in [`checkpoint-summary.md`](checkpoint-summary.md).
 - Actual model state: all parameters verified on `cuda:0`, dtype `torch.float16`. The script exits on an unavailable/wrong GPU, wrong dtype, or CPU-resident parameter; it cannot silently fall back.
 - Synchronized inference profiling recorded **129 CUDA-timed operator entries**, including 216 FP16 GEMM kernel calls (`hgemm_32x32x32_NT_vec`) and 24 CUTLASS FP16 attention calls. `nvidia-smi` attributed **1,404 MiB** to the benchmark process after model load and **1,522 MiB** after inference; PyTorch measured 1,277.98 MiB peak allocated device memory.
 - Peak process RSS: CPU runs **1,098.3–1,101.0 MiB**; CUDA process **8,006 MiB** during model loading.
@@ -46,4 +46,4 @@ ffmpeg -hide_banner -loglevel error \
 
 ## Support boundary
 
-The documented image is `ghcr.io/fermionresearch/phonon-cuda:1.0.8`, built with PyTorch 2.9.1+CUDA 12.8. The installed matching host PyTorch 2.9.1+cu128 has no SM 6.1 kernels and fails even a small FP16 CUDA matrix multiply. Docker had only the `runc` runtime, no NVIDIA Container Toolkit, and no cached Phonon image. No image was pulled, no host packages/configuration were changed, and no existing service was stopped or reconfigured. The successful route uses Fermion's unchanged engine source with an older published CUDA wheel; it demonstrates feasibility here but is not a documented or supported Fermion deployment configuration.
+The documented image is `ghcr.io/fermionresearch/phonon-cuda:1.0.8`, built with PyTorch 2.9.1+CUDA 12.8. The installed matching host PyTorch 2.9.1+cu128 has no SM 6.1 kernels and fails even a small FP16 CUDA matrix multiply. Docker had only the `runc` runtime, no NVIDIA Container Toolkit, and no cached Phonon image. No image was pulled, no host packages/configuration were changed, and no existing service was stopped or reconfigured. The successful baseline used the packed loader with an older published CUDA wheel. The dense FP16 sidecar path is an optional prototype addition. Neither local source route is a documented or supported Fermion deployment configuration.
