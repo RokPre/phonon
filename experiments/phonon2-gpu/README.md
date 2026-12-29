@@ -50,6 +50,8 @@ Reproduce the dense-path checks and benchmark after setup:
 
 The runner uses `OMP_NUM_THREADS=4`, disables tokenizer parallelism, pins `PHONON2_CUDA_DTYPE=float16`, and places Hugging Face, Fermion, pip, temp, and CUDA caches under `.cache/` in this repository.
 
+For the local i3 CUDA service, generate the sidecar once after `model.fermion` and `packed_manifest.json` are present, before the first dense-enabled server start. Do not invoke the converter from the shortcut or server startup: the service selects `dense-fp16`, and the loader validates the sidecar and fails clearly if it is missing or invalid rather than using packed weights.
+
 The benchmark starts a fresh process for every packed/dense × requested cold/warm trial. It reports model-ready time, the first real JFK call after the engine's normal silent warm-up, and the second same-shape call. Cold is confirmed only when `mincore` reports at most 5% of the selected checkpoint/config pages resident after one file-specific `POSIX_FADV_DONTNEED` advisory; warm is confirmed at 99% or higher after a parent pre-read. Failed residency thresholds are retained under `cold_not_confirmed` or `warm_not_confirmed` and excluded from confirmed-condition medians. No global page-cache clear is used. Current RSS and process-attributed NVIDIA memory are sampled at model-ready and after first speech; peak RSS and PyTorch peak allocated bytes are also recorded.
 
 - `conversion-results.json` — converter time, peak RSS, source/dense hashes, and output size from the published sidecar conversion.

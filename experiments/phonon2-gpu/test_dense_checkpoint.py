@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -18,10 +19,22 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "docker-phonon2"))
 import convert_dense_fp16 as converter  # noqa: E402
 import benchmark_checkpoint_paths as checkpoint_benchmark  # noqa: E402
+from phonon2_cuda_engine import _configured_checkpoint_format  # noqa: E402
 from phonon2_cuda_engine import _validate_dense_checkpoint  # noqa: E402
 
 
 class DenseCheckpointConversionTests(unittest.TestCase):
+    def test_checkpoint_format_selection_defaults_to_packed_and_requires_explicit_dense(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(_configured_checkpoint_format(), "packed")
+
+        with patch.dict(os.environ, {"PHONON2_CHECKPOINT_FORMAT": "dense-fp16"}):
+            self.assertEqual(_configured_checkpoint_format(), "dense-fp16")
+
+        with patch.dict(os.environ, {"PHONON2_CHECKPOINT_FORMAT": "dense-fp16-auto"}):
+            with self.assertRaisesRegex(SystemExit, "unsupported checkpoint format"):
+                _configured_checkpoint_format()
+
     def test_cache_classification_uses_unrounded_residency(self) -> None:
         self.assertEqual(
             checkpoint_benchmark.classify_cache_condition("cold", {"weights": 5.0001}),

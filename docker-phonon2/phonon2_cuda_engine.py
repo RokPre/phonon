@@ -61,6 +61,12 @@ def _validate_dense_checkpoint(path: Path, manifest: dict) -> None:
                 )
 
 
+def _configured_checkpoint_format() -> str:
+    checkpoint_format = os.environ.get("PHONON2_CHECKPOINT_FORMAT", "packed").lower()
+    if checkpoint_format not in {"packed", "dense-fp16"}:
+        raise SystemExit(f"[phonon-cuda] unsupported checkpoint format {checkpoint_format!r}")
+    return checkpoint_format
+
 
 # ---------------------------------------------------------------- slaney mel (librosa's matrix, numpy)
 def _hz_to_mel(f):
@@ -140,9 +146,7 @@ class Transcriber:
         self.pad_s = float(os.environ.get("PHONON2_CUDA_PAD_S", "5.0"))
         self.K = int(os.environ.get("PHONON2_CUDA_K", "16"))
         self.dtype = getattr(torch, os.environ.get("PHONON2_CUDA_DTYPE", "bfloat16"))
-        self.checkpoint_format = os.environ.get("PHONON2_CHECKPOINT_FORMAT", "packed").lower()
-        if self.checkpoint_format not in {"packed", "dense-fp16"}:
-            raise SystemExit(f"[phonon-cuda] unsupported checkpoint format {self.checkpoint_format!r}")
+        self.checkpoint_format = _configured_checkpoint_format()
         dense_path = self.model_dir / "model.dense.fp16.safetensors"
         started = time.perf_counter()
         log(f"loading Phonon-2 from {self.model_dir} ...")
