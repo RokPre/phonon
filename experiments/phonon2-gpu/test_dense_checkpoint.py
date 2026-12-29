@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "docker-phonon2"))
 import convert_dense_fp16 as converter  # noqa: E402
 import benchmark_checkpoint_paths as checkpoint_benchmark  # noqa: E402
 from phonon2_cuda_engine import _configured_checkpoint_format  # noqa: E402
+from phonon2_cuda_engine import _require_dense_checkpoint  # noqa: E402
 from phonon2_cuda_engine import _validate_dense_checkpoint  # noqa: E402
 
 
@@ -97,6 +98,17 @@ class DenseCheckpointConversionTests(unittest.TestCase):
                 converter.convert(self.model_dir)
         self.assertTrue(self.destination.is_file())
         self.assertEqual(self.source.read_bytes(), self.source_before)
+
+    def test_dense_request_fails_for_missing_or_corrupt_sidecar(self) -> None:
+        missing_path = self.model_dir / converter.OUTPUT_NAME
+        with self.assertRaisesRegex(SystemExit, "dense-fp16 checkpoint not found"):
+            _require_dense_checkpoint(missing_path)
+
+        corrupt_path = self.model_dir / "corrupt.safetensors"
+        corrupt_path.write_bytes(b"not a safetensors checkpoint")
+        manifest = json.loads((self.model_dir / "packed_manifest.json").read_text())
+        with self.assertRaisesRegex(SystemExit, "invalid dense-fp16 checkpoint"):
+            _validate_dense_checkpoint(corrupt_path, manifest)
 
     def test_loader_checks_sidecar_provenance_and_dtypes(self) -> None:
         dense_path = self.model_dir / "validated.safetensors"

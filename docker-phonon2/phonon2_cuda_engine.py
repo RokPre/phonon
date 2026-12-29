@@ -38,27 +38,37 @@ HF_CONFIG = {
 def log(message: str) -> None:
     print(f"[phonon-cuda] {message}", file=sys.stderr, flush=True)
 
+def _require_dense_checkpoint(path: Path) -> None:
+    if not path.is_file():
+        raise SystemExit(f"[phonon-cuda] dense-fp16 checkpoint not found: {path}")
+
+
 def _validate_dense_checkpoint(path: Path, manifest: dict) -> None:
     from safetensors import safe_open
 
     if manifest.get("format") != "fermion-five-value-parakeet-v1":
         raise SystemExit("[phonon-cuda] unsupported packed source manifest format")
-    with safe_open(str(path), framework="pt", device="cpu") as dense:
-        metadata = dense.metadata() or {}
-        if metadata.get("format") != "phonon2-dense-fp16-v1":
-            raise SystemExit("[phonon-cuda] dense checkpoint has an unsupported format")
-        if metadata.get("source_sha256") != manifest.get("container_sha256"):
-            raise SystemExit("[phonon-cuda] dense checkpoint does not match the packed source manifest")
-        keys = dense.keys()
-        if metadata.get("tensor_count") != str(len(keys)):
-            raise SystemExit("[phonon-cuda] dense checkpoint tensor count does not match its metadata")
-        for key in keys:
-            expected_dtype = "I64" if key.endswith("num_batches_tracked") else "F16"
-            actual_dtype = dense.get_slice(key).get_dtype()
-            if actual_dtype != expected_dtype:
-                raise SystemExit(
-                    f"[phonon-cuda] dense checkpoint tensor {key} has dtype {actual_dtype}, expected {expected_dtype}"
-                )
+    try:
+        with safe_open(str(path), framework="pt", device="cpu") as dense:
+            metadata = dense.metadata() or {}
+            if metadata.get("format") != "phonon2-dense-fp16-v1":
+                raise SystemExit("[phonon-cuda] dense checkpoint has an unsupported format")
+            if metadata.get("source_sha256") != manifest.get("container_sha256"):
+                raise SystemExit("[phonon-cuda] dense checkpoint does not match the packed source manifest")
+            keys = dense.keys()
+            if metadata.get("tensor_count") != str(len(keys)):
+                raise SystemExit("[phonon-cuda] dense checkpoint tensor count does not match its metadata")
+            for key in keys:
+                expected_dtype = "I64" if key.endswith("num_batches_tracked") else "F16"
+                actual_dtype = dense.get_slice(key).get_dtype()
+                if actual_dtype != expected_dtype:
+                    raise SystemExit(
+                        f"[phonon-cuda] dense checkpoint tensor {key} has dtype {actual_dtype}, expected {expected_dtype}"
+                    )
+    except SystemExit:
+        raise
+    except Exception as exc:
+        raise SystemExit(f"[phonon-cuda] invalid dense-fp16 checkpoint {path}: {exc}") from exc
 
 
 def _configured_checkpoint_format() -> str:
@@ -154,8 +164,7 @@ class Transcriber:
         if self.checkpoint_format == "dense-fp16":
             if self.dtype != torch.float16:
                 raise SystemExit("[phonon-cuda] dense-fp16 checkpoint requires PHONON2_CUDA_DTYPE=float16")
-            if not dense_path.is_file():
-                raise SystemExit(f"[phonon-cuda] dense-fp16 checkpoint not found: {dense_path}")
+            _require_dense_checkpoint(dense_path)
             manifest_path = self.model_dir / "packed_manifest.json"
             if not manifest_path.is_file():
                 raise SystemExit(f"[phonon-cuda] packed source manifest not found: {manifest_path}")
