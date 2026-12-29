@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the published Phonon-2 CPU engine with Fermion's unchanged CUDA engine source."""
+"""Compare the published Phonon-2 CPU engine with the CUDA engine in packed mode."""
 from __future__ import annotations
 
 from contextlib import redirect_stderr
@@ -46,6 +46,7 @@ def local_environment() -> dict[str, str]:
         (ROOT / rel).mkdir(parents=True, exist_ok=True)
     env.update(
         PHONON2_CUDA_DTYPE="float16",
+        PHONON2_CHECKPOINT_FORMAT="packed",
         PHONON2_CUDA_WARMUP="first",
         PHONON2_CUDA_PAD_S="5",
         OMP_NUM_THREADS=str(THREADS),
@@ -194,6 +195,8 @@ def run_cuda(audio, duration_s: float) -> dict:
             raise RuntimeError(f"model parameters are not all FP16: {dtypes}")
         if engine.device_name != device_name or engine.dtype != torch.float16:
             raise RuntimeError("engine did not retain the requested CUDA device and FP16 dtype")
+        if engine.checkpoint_format != "packed":
+            raise RuntimeError(f"baseline benchmark must use packed checkpoint, found {engine.checkpoint_format}")
 
         model_memory_mib = torch.cuda.memory_allocated() / (1024 ** 2)
         process_rows = own_gpu_memory_rows()
@@ -260,12 +263,13 @@ def run_cuda(audio, duration_s: float) -> dict:
 
         latencies = [entry["inference_s"] for entry in steady]
         return {
-            "engine": "unchanged docker-phonon2 CUDA engine source",
+            "engine": "docker-phonon2 CUDA engine source, packed checkpoint mode",
             "torch": torch.__version__,
             "cuda_runtime": torch.version.cuda,
             "device": device_name,
             "compute_capability": list(capability),
             "dtype": str(engine.dtype).split(".")[-1],
+            "checkpoint_format": engine.checkpoint_format,
             "model_parameter_devices": devices,
             "model_parameter_dtypes": dtypes,
             "model_resolve_s": round(resolve_s, 4),
